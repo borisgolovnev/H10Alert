@@ -943,7 +943,6 @@ final class ECGPanTompkinsDetector {
 final class ECGAnalyser {
 
     var valuesPerSecond: Double
-    var valuesPerPoint: Double
     var timeRange: Range<Int>
 
     /// The range actually analysed, clamped to the data. The old code built
@@ -968,19 +967,20 @@ final class ECGAnalyser {
     var artifactMask: ECGArtifactMask?
 
     init(with data: ECGData, range: Range<Int>, artifactMask: ECGArtifactMask? = nil) {
-        valuesPerSecond = data.samplesPerSecond
-        valuesPerPoint = data.valuesPerPoint
+        let ecgStreamId = data.ecgDataStreamId()!
+
+        valuesPerSecond = data.samplesPerSecond(of: ecgStreamId)
         timeRange = range
         self.artifactMask = artifactMask
 
         let lower = max(0, range.lowerBound)
-        let upper = min(data.numValues, max(lower, range.upperBound))
+        let upper = min(data.numValues(of: ecgStreamId), max(lower, range.upperBound))
         analysedRange = lower..<upper
 
-        update(with: data)
+        update(with: data, streamId: ecgStreamId)
     }
 
-    func update(with data: ECGData) {
+    func update(with data: ECGData, streamId:String) {
         // Every buffer is cleared. `integralData` was previously never reset,
         // so a second call would have appended onto stale data.
         sampleData.removeAll(keepingCapacity: true)
@@ -995,8 +995,8 @@ final class ECGAnalyser {
         guard analysedRange.count > 10, valuesPerSecond > 0 else { return }
 
         let padStart = max(0, analysedRange.lowerBound - contextSamples)
-        let padEnd = min(data.numValues, analysedRange.upperBound + contextSamples)
-        let padded = data.getData(padStart..<padEnd).map { Float($0) }
+        let padEnd = min(data.numValues(of: streamId), analysedRange.upperBound + contextSamples)
+        let padded = data.getData(padStart..<padEnd, of: streamId).map { Float($0) }
         guard padded.count > 10 else { return }
 
         let channels = ECGSignalPipeline.process(padded, samplesPerSecond: valuesPerSecond)
@@ -1136,6 +1136,7 @@ final class ECGAnalyser {
     /// a boundary, and the thresholds and RR averages never re-learn from
     /// scratch mid-recording.
     class func analyze(data: ECGData,
+                       streamId: String,
                        measureQT: Bool = false,
                        qtOptions: ECGQTOptions = ECGQTOptions(),
                        detectArtifacts: Bool = true,
@@ -1145,8 +1146,8 @@ final class ECGAnalyser {
                        progress: ((Float) -> Void)?) -> ECGAnalyserAnalysis {
 
         let result = ECGAnalyserAnalysis()
-        let fs = data.samplesPerSecond
-        let total = data.numValues
+        let fs = data.samplesPerSecond(of: streamId)
+        let total = data.numValues(of: streamId)
         result.samplesPerSecond = fs
 
         guard total > 10, fs > 0 else { return result }
@@ -1169,7 +1170,7 @@ final class ECGAnalyser {
             let padStart = max(0, position - context)
             let padEnd = min(total, coreEnd + context)
 
-            let padded = data.getData(padStart..<padEnd).map { Float($0) }
+            let padded = data.getData(padStart..<padEnd, of: streamId).map { Float($0) }
             if padded.count > 10 {
                 let channels = ECGSignalPipeline.process(padded, samplesPerSecond: fs)
                 let candidates = ECGSignalPipeline.candidates(

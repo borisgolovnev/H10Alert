@@ -10,7 +10,12 @@ import CoreGraphics
 
 class ECGDataExporterPDF: ECGDataExporter {
     
-    override var filename:String { super.filename + ".pdf" }
+    override var filename:String {
+        let dateString = ECGDataExporter.df.string(from: date)
+        return dataStream + "_" + dateString + ".pdf"
+    }
+    
+    var accDataStream:String? = nil
     
     var ctx:CGContext!
     
@@ -18,6 +23,9 @@ class ECGDataExporterPDF: ECGDataExporter {
     let PDF_MARGIN_MM = 12.0
     let STRIPE_HEIGHT_MM = 40
     let STRIPE_SPACING_MM = 5
+    
+    let mms:Double = UserDefaults.standard.double(forKey: UserDefaults.Keys.lastUsedMMS)
+    let mmmv:Double = UserDefaults.standard.double(forKey: UserDefaults.Keys.lastUsedMMMV)
     
     let dcf = DateComponentsFormatter()
     
@@ -47,8 +55,8 @@ class ECGDataExporterPDF: ECGDataExporter {
     
     var notes = [Int:NSMutableAttributedString]()
     
-    override init(data: ECGData) {
-        super.init(data: data)
+    override init(data: ECGData, streamId:String) {
+        super.init(data: data, streamId: streamId)
         
         dcf.allowedUnits = [.hour, .minute, .second]
         
@@ -61,10 +69,10 @@ class ECGDataExporterPDF: ECGDataExporter {
         contentRect.origin.x = PDF_MARGIN_MM + (contentRect.width - evenWidth) / 2.0
         contentRect.size.width = evenWidth
         
-        let samplesPerMm = data.samplesPerSecond / data.mms
-        let timeScale = data.mms / 25.0
+        let samplesPerMm = data.samplesPerSecond(of: dataStream) / mms
+        let timeScale = mms / 25.0
         let maxStripeDuration = 10.001 / timeScale
-        let maxSamplesPerOneStripe = Int(maxStripeDuration * data.samplesPerSecond)
+        let maxSamplesPerOneStripe = Int(maxStripeDuration * data.samplesPerSecond(of: dataStream))
         totalSamplesPerStripe = Int(contentRect.width * samplesPerMm)
         if totalSamplesPerStripe > maxSamplesPerOneStripe {
             trailingSamplesPerStripe = totalSamplesPerStripe - maxSamplesPerOneStripe
@@ -73,6 +81,14 @@ class ECGDataExporterPDF: ECGDataExporter {
             samplesPerStripe = totalSamplesPerStripe
         }
         stripesPerPage = Int(contentRect.height) / (STRIPE_HEIGHT_MM + STRIPE_SPACING_MM)
+        
+        if self.combineStreams {
+            let deviceId = String(streamId.dropLast(4))
+            let possibleAccStreamId = deviceId + "_acc"
+            if data.allStreams().contains(possibleAccStreamId) {
+                accDataStream = possibleAccStreamId
+            }
+        }
     }
     
     override func updateParams() {
@@ -88,8 +104,8 @@ class ECGDataExporterPDF: ECGDataExporter {
             sampleCount -= samplesPerPage
         }
         
-        let recordingDate = ECGDataExporter.df.string(from: date)
-        let durationSeconds = round(CGFloat(range.count) / data.samplesPerSecond)
+        let recordingDate = ECGDataExporter.dfFull.string(from: date)
+        let durationSeconds = round(CGFloat(range.count) / data.samplesPerSecond(of: dataStream))
         let durationString = dcf.string(from:durationSeconds) ?? "0"
         var numPages = String(numPages) + (numPages > 1 ? " pages" : " page")
         exportInfo = numPages
@@ -108,14 +124,14 @@ class ECGDataExporterPDF: ECGDataExporter {
         strHeader2 = NSMutableAttributedString(string: UIApplication.appString(), attributes: attrSubheaders)
         strHeader3 = NSMutableAttributedString(string: "Starts on: " + recordingDate + "\n", attributes: attrInfo)
         strHeader4 = NSMutableAttributedString(string: String(format: "Duration: %@", durationString), attributes: attrInfo)
-        strHeader5 = NSMutableAttributedString(string: String(format: "%d mm/s, %d mm/mV, %.03f Hz", Int(data.mms), Int(data.mmmv), data.samplesPerSecond), attributes: attrInfo)
+        strHeader5 = NSMutableAttributedString(string: String(format: "%d mm/s, %d mm/mV, %.03f Hz", Int(mms), Int(mmmv), data.samplesPerSecond(of: dataStream)), attributes: attrInfo)
         strHeader6 = NSMutableAttributedString(string: numPages, attributes: attrInfo)
         
         dcf.unitsStyle = .abbreviated
         
         notes.removeAll()
         for (noteTimestamp, noteString) in data.notes {
-            let sampleNumber = data.getSampleNumberAt(timestamp:noteTimestamp)
+            let sampleNumber = data.getSampleNumberAt(timestamp:noteTimestamp, in: dataStream)
             if range.contains(sampleNumber) {
                 notes[sampleNumber - range.startIndex] = NSMutableAttributedString(string:"*" + noteString, attributes:attrTimestamps)
             }
@@ -142,13 +158,19 @@ class ECGDataExporterPDF: ECGDataExporter {
         }
         ctx.closePDF()
         
-        if !notesOnly {
-            assert(numPages == pagesWritten)
+        if !shouldCancel {
+            if !notesOnly {
+                assert(numPages == pagesWritten)
+            }
+            delegate?.dataExporterDidFinish(dataUrl: outputURL)
         }
-        delegate?.dataExporterDidFinish(dataUrl: outputURL)
     }
     
     func addPage(aroundSample:Int = -1) -> Bool {
+        if shouldCancel {
+            return false
+        }
+        
         let margin = PDF_MARGIN_MM / PDF_POINT_MM
         let stripeWithMargin = CGFloat(STRIPE_HEIGHT_MM + STRIPE_SPACING_MM)
         ctx.beginPDFPage(nil)
@@ -210,7 +232,7 @@ class ECGDataExporterPDF: ECGDataExporter {
                     if RsThisStripe.count > 1 {
                         for i in 1..<RsThisStripe.count {
                             let RRsamples = RsThisStripe[i].globalOffset - RsThisStripe[i - 1].globalOffset
-                            let RRms = Int((Double(RRsamples) / data.samplesPerSecond) * 1000)
+                            let RRms = Int((Double(RRsamples) / data.samplesPerSecond(of: dataStream)) * 1000)
                             let HR = Int(60000.0 / Double(RRms))
                             let sampleOffset = (RsThisStripe[i - 1].globalOffset + RsThisStripe[i].globalOffset)/2
                             let labelString = NSMutableAttributedString(string:"\(showHr ? HR : RRms)", attributes:attrRrs)
@@ -250,17 +272,16 @@ class ECGDataExporterPDF: ECGDataExporter {
                 }
             }
             
-            if withTimestamps {
-                ctx.saveGState()
-                ctx.translateBy(x: 0, y: lineTop / PDF_POINT_MM)
-                ctx.textPosition = CGPoint(x: 0, y: 2)
-                
-                let stripeStartDate = date.addingTimeInterval(Double(stripeStart) / data.samplesPerSecond)
-                let stripeTime = ECGDataExporter.df.string(from: stripeStartDate)
-                let ts = NSMutableAttributedString(string: stripeTime, attributes: attrTimestamps)
-                CTLineDraw(CTLineCreateWithAttributedString(ts), ctx)
-                ctx.restoreGState()
-            }
+            //timestamps
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: lineTop / PDF_POINT_MM)
+            ctx.textPosition = CGPoint(x: 0, y: 2)
+            
+            let stripeStartDate = date.addingTimeInterval(Double(stripeStart) / data.samplesPerSecond(of: dataStream))
+            let stripeTime = ECGDataExporter.dfFull.string(from: stripeStartDate)
+            let ts = NSMutableAttributedString(string: stripeTime, attributes: attrTimestamps)
+            CTLineDraw(CTLineCreateWithAttributedString(ts), ctx)
+            ctx.restoreGState()
             
             if allDone { break }
         }
@@ -302,8 +323,51 @@ class ECGDataExporterPDF: ECGDataExporter {
         var result = 0.0
         
         //graph
-        let values = data.getData(from: from + range.lowerBound, to: to + range.lowerBound)
-        let trailingValues = data.getData(from: to + range.lowerBound, to: min(range.upperBound, to + range.lowerBound + trailingSamplesPerStripe))
+        let mainFrom = from + range.lowerBound
+        let mainTo = to + range.lowerBound
+        let trailingFrom = to + range.lowerBound
+        let trailingTo = min(range.upperBound, to + range.lowerBound + trailingSamplesPerStripe)
+        
+        let values = data.getData(of: dataStream, from:mainFrom, to: mainTo)
+        let trailingValues = data.getData(of:dataStream, from: trailingFrom, to: trailingTo)
+        
+        var accXValues:[Int32]? = nil
+        var accYValues:[Int32]? = nil
+        var accZValues:[Int32]? = nil
+        var trailingAccXValues:[Int32]? = nil
+        var trailingAccYValues:[Int32]? = nil
+        var trailingAccZValues:[Int32]? = nil
+        if let accDataStream = accDataStream {
+            var accMainFrom = data.estimatedSampleOffset(in: accDataStream, forOffset: mainFrom, of: dataStream) ?? 0
+            accMainFrom = (accMainFrom / 3) * 3
+            var accMainTo = data.estimatedSampleOffset(in: accDataStream, forOffset: mainTo, of: dataStream) ?? 0
+            accMainTo = (accMainTo / 3) * 3
+            var accTrailingFrom = data.estimatedSampleOffset(in: accDataStream, forOffset: trailingFrom, of: dataStream) ?? 0
+            accTrailingFrom = (accTrailingFrom / 3) * 3
+            var accTrailingTo = data.estimatedSampleOffset(in: accDataStream, forOffset: trailingTo, of: dataStream) ?? 0
+            accTrailingTo = (accTrailingTo / 3) * 3
+            
+            let accValues = data.getData(of: accDataStream, from:accMainFrom, to: accMainTo)
+            accXValues = []
+            accYValues = []
+            accZValues = []
+            for i in stride(from: 0, to: accValues.count, by: 3) {
+                accXValues!.append(accValues[i + 0])
+                accYValues!.append(accValues[i + 1])
+                accZValues!.append(accValues[i + 2])
+            }
+            
+            let trailingAccValues = data.getData(of:accDataStream, from: accTrailingFrom, to: accTrailingTo)
+            trailingAccXValues = []
+            trailingAccYValues = []
+            trailingAccZValues = []
+            for i in stride(from: 0, to: trailingAccValues.count, by: 3) {
+                trailingAccXValues!.append(trailingAccValues[i + 0])
+                trailingAccYValues!.append(trailingAccValues[i + 1])
+                trailingAccZValues!.append(trailingAccValues[i + 2])
+            }
+        }
+        
         if values.count > 0 {
             var clippedRect = stripeRect
             if values.count < totalSamplesPerStripe {
@@ -331,6 +395,66 @@ class ECGDataExporterPDF: ECGDataExporter {
                 ctx.setStrokeColor(trailingLineColor.cgColor)
                 ctx.strokePath()
             }
+            
+            
+            if let accXValues = accXValues,
+               let accYValues = accYValues,
+               let accZValues = accZValues,
+               let trailingAccXValues = trailingAccXValues,
+               let trailingAccYValues = trailingAccYValues,
+               let trailingAccZValues = trailingAccZValues
+            {
+                let accelerometerOffset = PDF_POINT_MM * 60
+                let accelerometerScale = 0.02
+                
+                let seriesXPath = pathForSeries(series: accXValues, inRect: clippedRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                ctx.addPath(seriesXPath.cgPath)
+                ctx.setStrokeColor(UIColor.red.cgColor)
+                ctx.setLineWidth(0.8)
+                ctx.setLineJoin(.round)
+                ctx.setLineCap(.round)
+                ctx.strokePath()
+                
+                let seriesYPath = pathForSeries(series: accYValues, inRect: clippedRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                ctx.addPath(seriesYPath.cgPath)
+                ctx.setStrokeColor(UIColor.green.cgColor)
+                ctx.setLineWidth(0.8)
+                ctx.setLineJoin(.round)
+                ctx.setLineCap(.round)
+                ctx.strokePath()
+                
+                let seriesZPath = pathForSeries(series: accZValues, inRect: clippedRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                ctx.addPath(seriesZPath.cgPath)
+                ctx.setStrokeColor(UIColor.blue.cgColor)
+                ctx.setLineWidth(0.8)
+                ctx.setLineJoin(.round)
+                ctx.setLineCap(.round)
+                ctx.strokePath()
+                
+                if trailingAccXValues.count > 0 {
+                    var trailingRect = stripeRect
+                    trailingRect.size.width *= Double(trailingValues.count) / Double(totalSamplesPerStripe)
+                    trailingRect.origin.x = clippedRect.maxX
+                    
+                    let trailingSeriesXPath = pathForSeries(series: trailingAccXValues, inRect: trailingRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                    ctx.addPath(trailingSeriesXPath.cgPath)
+                    ctx.setStrokeColor(UIColor.red.withAlphaComponent(0.5).cgColor)
+                    ctx.strokePath()
+                    
+                    let trailingSeriesYPath = pathForSeries(series: trailingAccYValues, inRect: trailingRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                    ctx.addPath(trailingSeriesYPath.cgPath)
+                    ctx.setStrokeColor(UIColor.green.withAlphaComponent(0.5).cgColor)
+                    ctx.strokePath()
+                    
+                    let trailingSeriesZPath = pathForSeries(series: trailingAccZValues, inRect: trailingRect, overrideYScale: accelerometerScale, extraYOffset: accelerometerOffset)
+                    ctx.addPath(trailingSeriesZPath.cgPath)
+                    ctx.setStrokeColor(UIColor.blue.withAlphaComponent(0.5).cgColor)
+                    ctx.strokePath()
+                }
+            }
+            
+            
+            
         }
         return result
     }
@@ -375,9 +499,9 @@ class ECGDataExporterPDF: ECGDataExporter {
         return result
     }
     
-    func pathForSeries(series:[Int32], inRect rect:CGRect) -> UIBezierPath {
+    func pathForSeries(series:[Int32], inRect rect:CGRect, overrideYScale:CGFloat = 0, extraYOffset:CGFloat = 0) -> UIBezierPath {
         let y = (CGFloat(STRIPE_HEIGHT_MM) / 2.0) / PDF_POINT_MM
-        let scale = (1.0 / PDF_POINT_MM) * data.mmmv / 1000.0
+        let scale = (overrideYScale != 0) ? overrideYScale : (1.0 / PDF_POINT_MM) * mmmv / 1000.0
         let left = rect.minX
         let width = rect.width
         let count = CGFloat(series.count)
@@ -387,7 +511,7 @@ class ECGDataExporterPDF: ECGDataExporter {
         for value in series {
             counter = counter + 1
             let offset = (counter / count) * width
-            let norm = y - CGFloat(value) * scale
+            let norm = y - CGFloat(value) * scale + extraYOffset
             if first {
                 result.move(to: CGPoint(x: left + offset, y: norm))
                 first = false

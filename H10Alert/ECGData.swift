@@ -7,52 +7,99 @@
 
 import Foundation
 import PolarBleSdk
-import InfiniteGraph
 import UniformTypeIdentifiers
 
-final class ECGData : InfiniteGraphDataSource, Codable {
+final class ECGData : Codable {
 
-    var heartRates = [UInt8]()
-    var segments = [ECGDataFile]()
-    var notes = [UInt64:String]()
-    var startDate = Date()
-    var mms:Double = UserDefaults.standard.double(forKey: UserDefaults.Keys.lastUsedMMS)
-    var mmmv:Double = UserDefaults.standard.double(forKey: UserDefaults.Keys.lastUsedMMMV)
-    
     enum CodingKeys: String, CodingKey {
         case heartRates
         case segments
         case notes
         case startDate
-        case mms
-        case mmmv
         case documentName
     }
+    
+    var heartRates = [UInt8]()
+    var segments = [ECGDataFile]()
+    var notes = [UInt64:String]()
+    var startDate = Date()
+    var documentName = NSUUID().uuidString.appending("." + ECGData.fileExtension)
+    
+    
     
     static let fileExtensionLegacy = "ecgdata"
     static let fileExtension = "ecgdata2"
     static let infoFilename = "info.json"
     static let timestampToSeconds = 1_000_000_000.000
-    var documentName = NSUUID().uuidString.appending("." + ECGData.fileExtension)
+    static let polarEpochUnixOffset: UInt64 = 946_684_800 // Unix seconds at 2000-01-01T00:00:00Z
     
+    class func PolarTimestampForNow() -> UInt64 {
+        let t = Date().timeIntervalSince1970
+        let wholeSeconds = UInt64(t.rounded(.down))
+        let nanos = UInt64( (t - Double(wholeSeconds)) * 1_000_000_000 )
+        return (wholeSeconds - polarEpochUnixOffset) * 1_000_000_000 + nanos
+    }
+    
+    
+    var documentUrl:URL {
+        get {
+            URL.documentsDirectory().appendingPathComponent(documentName)
+        }
+    }
+    
+    var isComplete = true
     var isLive = true
     var isFromAlertApp = false
     
+    var segmentsByStreamId: [String: [ECGDataFile]] = [:]
+    var offsetsIntoStreamsInTimestamps: [String: Int] = [:]
+    var offsetsIntoStreamsInSamples: [String: Int] = [:]
+    
+    //arrays for fixing device timestamps into real timestamps (devices clocks never set correctly)
+    var streamFirstTimestampOriginal: [String: UInt64] = [:]
+    var streamFirstTimestampReal: [String: UInt64] = [:]
+    
     var firstTimestamp:UInt64 {
         get {
-            guard segments.count > 0 else { return 0 }
-            return segments.first!.firstTimestamp
+            guard segments.count(where: {$0.numSamples > 0}) > 0 else { return 0 }
+            return segments.first(where: {$0.numSamples > 0})!.firstTimestamp
         }
     }
     var lastTimestamp:UInt64 {
         get {
-            guard segments.count > 0 else { return UInt64.max }
-            return segments.last!.lastTimestamp
+            guard segments.count(where: {$0.numSamples > 0}) > 0 else { return UInt64.max }
+            return segments.last(where: {$0.numSamples > 0})!.lastTimestamp
         }
     }
     
     init() {
         
+    }
+    
+    func updateOffsets() {
+        var minOffset:UInt64 = .max
+        for streamSegments in segmentsByStreamId.values {
+            guard let segment = streamSegments.first, segment.firstTimestamp > 0 else { continue }
+            if segment.firstTimestamp < minOffset {
+                minOffset = segment.firstTimestamp
+            }
+        }
+        for (streamId, streamSegments) in segmentsByStreamId {
+            guard let segment = streamSegments.first, segment.firstTimestamp > 0 else { continue }
+            let offsetInTimestamps = Int(segment.firstTimestamp - minOffset)
+            offsetsIntoStreamsInTimestamps[streamId] = offsetInTimestamps
+        }
+    }
+    
+    func checkFiles() {
+        let fm = FileManager.default
+        let pathPrefix = URL.documentsDirectory()
+        var allFilesExist = true
+        for segment in segments {
+            let fullPath = pathPrefix.appendingPathComponent(segment.filePath)
+            allFilesExist = allFilesExist && fm.fileExists(atPath: fullPath.path)
+        }
+        isComplete = allFilesExist
     }
     
     init(from decoder: Decoder) throws {
@@ -63,10 +110,13 @@ final class ECGData : InfiniteGraphDataSource, Codable {
         notes = try container.decode([UInt64:String].self, forKey: .notes)
         startDate = try container.decode(Date.self, forKey: .startDate)
         
-        mms = try container.decodeIfPresent(Double.self, forKey: .mms) ?? 25.0
-        mmmv = try container.decodeIfPresent(Double.self, forKey: .mmmv) ?? 10.0
-        
         documentName = try container.decode(String.self, forKey: .documentName)
+        
+        for segment in segments {
+            segmentsByStreamId[segment.streamId, default:[]].append(segment)
+        }
+        updateOffsets()
+        checkFiles()
     }
     
     
@@ -78,26 +128,139 @@ final class ECGData : InfiniteGraphDataSource, Codable {
         return true
     }
     
-    func append(newData:PolarEcgData) {
+    func resetTimestampAdjustment(for stream:String) {
+        streamFirstTimestampOriginal[stream] = nil
+        streamFirstTimestampReal[stream] = nil
+    }
+    
+    func append(newData:PolarEcgData, for stream:String) {
+        guard newData.samples.count > 0 else { return }
+        
+        if streamFirstTimestampOriginal[stream] == nil {
+            streamFirstTimestampOriginal[stream] = newData.timeStamp
+            streamFirstTimestampReal[stream] = ECGData.PolarTimestampForNow()
+        }
+        var dataWithFixedTimestamp = newData
+        dataWithFixedTimestamp.timeStamp = streamFirstTimestampReal[stream]! + dataWithFixedTimestamp.timeStamp - streamFirstTimestampOriginal[stream]!
+        
+        let newDataTimeStamp = dataWithFixedTimestamp.timeStamp
         var added = false
-        if segments.last?.canAppend(data: newData) ?? false {
-            let lastTimestamp = min(newData.timeStamp, segments.last!.timestamps.last ?? newData.timeStamp)
-            let timestampDifference = newData.timeStamp - lastTimestamp
+        let currentSegment = segmentsByStreamId[stream]?.last
+        if currentSegment?.canAppend(data: dataWithFixedTimestamp) ?? false {
+            let lastTimestamp = min(newDataTimeStamp, currentSegment!.timestamps.last ?? newDataTimeStamp)
+            let timestampDifference = newDataTimeStamp - lastTimestamp
             let timeDifference = Double(timestampDifference) / ECGData.timestampToSeconds
-            if timeDifference < 3.0 {
-                segments.last?.append(newData: newData)
+            if timeDifference < 5.0 {
+                currentSegment?.append(newData: dataWithFixedTimestamp)
                 added = true
             }
         }
         if !added {
-            self.saveToFile(writeSegmentsToDisk: false)
-            segments.last?.dumpToFile()
+            if let currentSegment = currentSegment {
+                self.saveToFile(writeSegmentsToDisk: false)
+                currentSegment.dumpToFile()
+            }
             
             let newSegment = ECGDataFile()
-            let fileName = String(newData.timeStamp)+".dat"
+            newSegment.streamId = stream
+            let fileName = "\(stream)_\(newDataTimeStamp).dat"
             newSegment.filePath = documentName + "/" + fileName
-            newSegment.append(newData: newData)
+            newSegment.append(newData: dataWithFixedTimestamp)
             segments.append(newSegment)
+            segmentsByStreamId[stream, default:[]].append(newSegment)
+            if segmentsByStreamId.count == 1 {
+                updateOffsets()
+            }
+            
+            print("new segment! \(fileName)")
+        }
+    }
+    
+    func append(newData:PolarPpgData, for stream:String) {
+        guard newData.samples.count > 0 else { return }
+        
+        if streamFirstTimestampOriginal[stream] == nil {
+            streamFirstTimestampOriginal[stream] = newData.samples.first!.timeStamp
+            streamFirstTimestampReal[stream] = ECGData.PolarTimestampForNow()
+        }
+        var dataWithFixedTimestamp = newData
+        for i in 0..<dataWithFixedTimestamp.samples.count {
+            dataWithFixedTimestamp.samples[i].timeStamp = streamFirstTimestampReal[stream]! + dataWithFixedTimestamp.samples[i].timeStamp - streamFirstTimestampOriginal[stream]!
+        }
+        
+        let newDataTimeStamp = dataWithFixedTimestamp.samples.first!.timeStamp
+        var added = false
+        let currentSegment = segments.last(where: { $0.streamId == stream })
+        if currentSegment?.canAppend(data: dataWithFixedTimestamp) ?? false {
+            let lastTimestamp = min(newDataTimeStamp, currentSegment!.timestamps.last ?? newDataTimeStamp)
+            let timestampDifference = newDataTimeStamp - lastTimestamp
+            let timeDifference = Double(timestampDifference) / ECGData.timestampToSeconds
+            if timeDifference < 5.0 {
+                currentSegment?.append(newData: dataWithFixedTimestamp)
+                added = true
+            }
+        }
+        if !added {
+            if let currentSegment = currentSegment {
+                self.saveToFile(writeSegmentsToDisk: false)
+                currentSegment.dumpToFile()
+            }
+            
+            let newSegment = ECGDataFile()
+            newSegment.streamId = stream
+            let fileName = "\(stream)_\(newDataTimeStamp).dat"
+            newSegment.filePath = documentName + "/" + fileName
+            newSegment.append(newData: dataWithFixedTimestamp)
+            segments.append(newSegment)
+            segmentsByStreamId[stream, default:[]].append(newSegment)
+            if segmentsByStreamId.count == 1 {
+                updateOffsets()
+            }
+            
+            print("new segment! \(fileName)")
+        }
+    }
+    
+    func append(newData:PolarAccData, for stream:String) {
+        guard newData.samples.count > 0 else { return }
+        
+        if streamFirstTimestampOriginal[stream] == nil {
+            streamFirstTimestampOriginal[stream] = newData.samples.first!.timeStamp
+            streamFirstTimestampReal[stream] = ECGData.PolarTimestampForNow()
+        }
+        var dataWithFixedTimestamp = newData
+        for i in 0..<dataWithFixedTimestamp.samples.count {
+            dataWithFixedTimestamp.samples[i].timeStamp = streamFirstTimestampReal[stream]! + dataWithFixedTimestamp.samples[i].timeStamp - streamFirstTimestampOriginal[stream]!
+        }
+        
+        let newDataTimeStamp = dataWithFixedTimestamp.samples.first!.timeStamp
+        var added = false
+        let currentSegment = segments.last(where: { $0.streamId == stream })
+        if currentSegment?.canAppend(data: dataWithFixedTimestamp) ?? false {
+            let lastTimestamp = min(newDataTimeStamp, currentSegment!.timestamps.last ?? newDataTimeStamp)
+            let timestampDifference = newDataTimeStamp - lastTimestamp
+            let timeDifference = Double(timestampDifference) / ECGData.timestampToSeconds
+            if timeDifference < 15.0 {
+                currentSegment?.append(newData: dataWithFixedTimestamp)
+                added = true
+            }
+        }
+        if !added {
+            if let currentSegment = currentSegment {
+                self.saveToFile(writeSegmentsToDisk: false)
+                currentSegment.dumpToFile()
+            }
+            
+            let newSegment = ECGDataFile()
+            newSegment.streamId = stream
+            let fileName = "\(stream)_\(newDataTimeStamp).dat"
+            newSegment.filePath = documentName + "/" + fileName
+            newSegment.append(newData: dataWithFixedTimestamp)
+            segments.append(newSegment)
+            segmentsByStreamId[stream, default:[]].append(newSegment)
+            if segmentsByStreamId.count == 1 {
+                updateOffsets()
+            }
             
             print("new segment! \(fileName)")
         }
@@ -107,67 +270,192 @@ final class ECGData : InfiniteGraphDataSource, Codable {
         heartRates.append(heartRate)
     }
     
+    func hasStream(ofType type:PolarDeviceDataType) -> Bool {
+        for streamId in segmentsByStreamId.keys {
+            if streamId.polarDataType() == type {
+                return true
+            }
+        }
+        return false
+    }
+    
+    func allStreams() -> [String] {
+        Array(segmentsByStreamId.keys)
+    }
+    
+    func sortedStreams() -> [String] {
+        Array(segmentsByStreamId.keys).sorted { streamId1, streamId2 in
+            let type1 = streamId1.polarDataType()
+            let type2 = streamId2.polarDataType()
+            if type1 == type2 {
+                return streamId1.polarDeviceId() < streamId2.polarDeviceId()
+            }
+            if type1 == .ecg { //ecg goes first
+                return true
+            }
+            if type1 == .acc { //acc goes last
+                return false
+            }
+            if type1 == .ppg {
+                if type2 == .ecg { //ppg after ecg
+                    return false
+                } else if type2 == .acc { //and before acc
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    
+    func ecgDataStreamId() -> String? {
+        for streamId in segmentsByStreamId.keys {
+            if streamId.hasSuffix("ecg") {
+                return streamId
+            }
+        }
+        return nil
+    }
+    
+    func mainStreamId() -> String? {
+        ecgDataStreamId() ?? ppgDataStreamId() ?? allStreams().first ?? nil
+    }
+    
+    func ppgDataStreamId() -> String? {
+        for streamId in segmentsByStreamId.keys {
+            if streamId.hasSuffix("ppg") {
+                return streamId
+            }
+        }
+        return nil
+    }
+    
+    var maxValues:Int {
+        var result = 0
+        for streamId in segmentsByStreamId.keys {
+            result = max(numValues(of: streamId), result)
+        }
+        return result
+    }
+    
     var recordedDuration:TimeInterval { //slightly incorrect as first timestamp is the end of first batch of samples
-        segments.map({$0.recordedDuration}).reduce(0, +)
+        let duration = lastTimestamp - firstTimestamp
+        return Double(duration) / ECGData.timestampToSeconds
     }
     
     
-    var pointsPerSecond: CGFloat {
-        mms * InfiniteGraphView.screenMm
+    var totalSamples:Int {
+        segments.map(\.numSamples).reduce(0, +)
     }
     
-    var samplesPerSecond: CGFloat {
-        segments.last?.samplesPerSecond ?? 0
+    func samplesPerSecond(of stream:String) -> CGFloat {
+        let segmentsCount = segmentsByStreamId[stream]?.count ?? 0
+        if segmentsCount == 0 {
+            return 0
+        }
+        var result = segmentsByStreamId[stream]!.last!.samplesPerSecond
+        if result == 0 && segmentsCount > 1 {
+            result = segmentsByStreamId[stream]![segmentsCount - 1].samplesPerSecond
+        }
+        return result
     }
     
-    
-    
-    
-    
-    
-    
-    var valuesPerPoint: CGFloat {
-        self.samplesPerSecond / self.pointsPerSecond
-    }
-    
-    var valueScale: CGFloat {
-        InfiniteGraphView.screenMm * mmmv / 1000.0
-    }
-    
-    var numValues: Int {
-        segments.map({$0.numSamples}).reduce(0, +)
+    func numValues(of stream:String) -> Int {
+        guard segmentsByStreamId[stream]?.count ?? 0 > 0 else { return 0 }
+        let offset = offsetsIntoStreamsInSamples[stream] ?? 0
+        return offset + segmentsByStreamId[stream]!.map({$0.numSamples}).reduce(0, +)
     }
     
     var numTimestamps: Int {
         segments.map({$0.timestamps.count}).reduce(0, +)
     }
     
-    func getData(_ range:Range<Int>) -> [Int32] {
-        return getData(from: range.lowerBound, to: range.upperBound)
+    /// Estimates the offset in `targetStream` recorded at the same moment as `sourceOffset`
+    /// in `sourceStream`, going through timestamps.
+    ///
+    /// Offsets use the same space as `numValues(of:)` / `getData(of:from:to:)`
+    /// (they include `offsetsIntoStreamsInSamples`). Returns nil if either stream has no
+    /// loaded segments or no known sample rate. The result is clamped to `0...numValues(of:)`.
+    func estimatedSampleOffset(in targetStream: String, forOffset sourceOffset: Int, of sourceStream: String) -> Int? {
+ 
+        // Flattens a stream's segments into batches with global sample ranges and the timestamp
+        // of their first sample. ECG batch timestamps mark the *last* sample of a batch,
+        // ppg/acc mark the *first*.
+        func batches(of stream: String) -> [(start: Int, end: Int, t0: Int64, ns: Double)] {
+            let isEcg = stream.hasSuffix("ecg")
+            let fallbackRate = Double(samplesPerSecond(of: stream))
+            var result = [(start: Int, end: Int, t0: Int64, ns: Double)]()
+            var base = offsetsIntoStreamsInSamples[stream] ?? 0
+            for segment in segmentsByStreamId[stream] ?? [] {
+                let rate = segment.samplesPerSecond > 0 ? segment.samplesPerSecond : fallbackRate
+                if rate > 0 && segment.timestamps.count == segment.indices.count {
+                    let ns = ECGData.timestampToSeconds / rate
+                    for (b, timestamp) in segment.timestamps.enumerated() {
+                        let start = base + (b == 0 ? 0 : segment.indices[b - 1])
+                        let end = base + segment.indices[b]
+                        let lead = isEcg ? Int64((Double(end - start - 1) * ns).rounded()) : 0
+                        result.append((start, end, Int64(timestamp) - lead, ns))
+                    }
+                }
+                base += segment.numSamples
+            }
+            return result
+        }
+ 
+        let source = batches(of: sourceStream)
+        let target = batches(of: targetStream)
+        guard let lastSourceBatch = source.last, !target.isEmpty else { return nil }
+ 
+        // source offset -> timestamp (extrapolates outside the recording)
+        let sb = source.first { $0.end > sourceOffset } ?? lastSourceBatch
+        let time = sb.t0 + Int64((Double(sourceOffset - sb.start) * sb.ns).rounded())
+ 
+        // timestamp -> target offset
+        let i = target.lastIndex { $0.t0 <= time } ?? 0
+        let tb = target[i]
+        var offset = Double(tb.start) + Double(time - tb.t0) / tb.ns
+        if i < target.count - 1 { offset = min(offset, Double(tb.end)) } // time is in a gap: snap to the boundary
+ 
+        return min(max(Int(offset.rounded()), 0), numValues(of: targetStream))
     }
     
-    func getData(from:Int, to:Int) -> [Int32] {
+    func getData(_ range:Range<Int>, of streamId:String) -> [Int32] {
+        return getData(of:streamId, from: range.lowerBound, to: range.upperBound)
+    }
+    
+    func getData(of streamId:String, from:Int, to:Int) -> [Int32] {
         var result = [Int32]()
-        if from < to {
-            let (fromSegment, fromIndex) = getSegmentAndOffset(for: max(0, from))
-            let (toSegment, toIndex) = getSegmentAndOffset(for: min(numValues, to))
-            for sIdx in fromSegment...toSegment {
-                var range:Range<Int>!
-                if fromSegment != toSegment {
-                    if sIdx == fromSegment {
-                        range = fromIndex..<segments[fromSegment].numSamples
-                    } else if sIdx == toSegment {
-                        range = 0..<toIndex
+        let offsetAdjustedFrom = from - (offsetsIntoStreamsInSamples[streamId] ?? 0)
+        let offsetAdjustedTo = to - (offsetsIntoStreamsInSamples[streamId] ?? 0)
+        if offsetAdjustedTo < 0 {
+            return [Int32](repeating: 0, count: offsetAdjustedTo - offsetAdjustedFrom)
+        }
+        
+        if offsetAdjustedFrom < offsetAdjustedTo {
+            let (fromSegment, fromIndex) = getSegmentAndOffset(of:streamId, for: max(0, offsetAdjustedFrom))
+            let (toSegment, toIndex) = getSegmentAndOffset(of:streamId, for: min(numValues(of: streamId), offsetAdjustedTo))
+            if let relevantSegments = segmentsByStreamId[streamId] {
+                for sIdx in fromSegment...toSegment {
+                    var range:Range<Int>!
+                    if fromSegment != toSegment {
+                        if sIdx == fromSegment {
+                            range = fromIndex..<relevantSegments[fromSegment].numSamples
+                        } else if sIdx == toSegment {
+                            range = 0..<toIndex
+                        } else {
+                            range = 0..<relevantSegments[sIdx].numSamples
+                        }
                     } else {
-                        range = 0..<segments[sIdx].numSamples
+                        range = fromIndex..<toIndex
                     }
-                } else {
-                    range = fromIndex..<toIndex
-                }
-                for idx in range {
-                    result.append(segments[sIdx].samples[idx])
+                    for idx in range {
+                        result.append(relevantSegments[sIdx].samples[idx])
+                    }
                 }
             }
+        }
+        
+        if offsetAdjustedFrom < 0 {
+            result = [Int32](repeating: 0, count: -offsetAdjustedFrom) + result
         }
         return result
     }
@@ -179,14 +467,16 @@ final class ECGData : InfiniteGraphDataSource, Codable {
         return Double(relative) / Double(span)
     }
     
-    func getSampleNumberAt(timestamp:UInt64) -> Int {
+    func getSampleNumberAt(timestamp:UInt64, in streamId:String) -> Int {
         if timestamp < self.firstTimestamp || timestamp >= self.lastTimestamp {
             return -1
         }
         
+        guard let streamSegments = segmentsByStreamId[streamId] else { return -1 }
+        
         var sum = 0
-        for i in 0..<segments.count {
-            let segment = segments[i]
+        for i in 0..<streamSegments.count {
+            let segment = streamSegments[i]
             if timestamp >= segment.lastTimestamp {
                 sum += segment.numSamples
                 continue
@@ -198,22 +488,34 @@ final class ECGData : InfiniteGraphDataSource, Codable {
         return -1
     }
     
-    func getSegmentAndOffset(for globalOffset:Int) -> (Int, Int) {
+    func getSegmentAndOffset(of streamId:String, for globalOffset:Int) -> (Int, Int) {
+        guard let relevantSegments = segmentsByStreamId[streamId] else { return (0, 0) }
         var sum = 0
-        for i in 0 ..< segments.count {
-            let segment = segments[i]
+        for i in 0 ..< relevantSegments.count {
+            let segment = relevantSegments[i]
             if globalOffset < (sum + segment.numSamples) {
                 return (i, globalOffset - sum)
             }
             sum += segment.numSamples
         }
-        return (max(0, segments.count - 1), segments.last?.numSamples ?? 0)
+        return (max(0, relevantSegments.count - 1), relevantSegments.last?.numSamples ?? 0)
     }
     
     func loadAllSegments() {
         let pathPrefix = URL.documentsDirectory()
         segments.forEach { $0.loadFromFile(basePath:pathPrefix) }
         segments.removeAll { $0.saved != true }
+        
+        for (streamId, streamSegments) in segmentsByStreamId {
+            guard   let offsetInTimestamps = offsetsIntoStreamsInTimestamps[streamId],
+                    let segment = streamSegments.first,
+                        segment.firstTimestamp > 0 else { continue }
+            
+            let offsetInSeconds = Double(offsetInTimestamps) / ECGData.timestampToSeconds
+            let offsetInSamples = Int(offsetInSeconds * samplesPerSecond(of: streamId))
+            //print("\(streamId) ~~~ \(Double(offsetInTimestamps)) !!! \(samplesPerSecond(of: streamId)) @@@ \(offsetInSamples)")
+            offsetsIntoStreamsInSamples[streamId] = offsetInSamples
+        }
     }
     
     
@@ -271,9 +573,14 @@ final class ECGData : InfiniteGraphDataSource, Codable {
     }
     
     func saveToFile(writeSegmentsToDisk writeSegments:Bool = true) {
-        if numValues < 10 { return }
+        if totalSamples < 10 {
+            print("Not saving at this time as there aren't enough samples")
+            return
+        }
+        
         let rootUrl = URL.documentURL(documentName)
         let url = rootUrl.appendingPathComponent(ECGData.infoFilename, conformingTo: .data)
+        print("Saving to \(url.path)")
         let encoder = JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
         do {

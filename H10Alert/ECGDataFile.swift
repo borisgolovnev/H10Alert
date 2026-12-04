@@ -11,11 +11,11 @@ import PolarBleSdk
 final class ECGDataFile : Codable {
     
     enum CodingKeys: String, CodingKey {
-      case filePath, startDate, firstTimestamp, lastTimestamp
+      case filePath, startDate, firstTimestamp, lastTimestamp, streamId, streamSubtype
    }
     
     var samplesPerSecond:Double {
-        if timestamps.count > 1 && indices.count > 1 && timestamps.last != timestamps.first {
+        if timestamps.count > 1 && indices.count > 1 && timestamps.last != timestamps.first && timestamps.last! > timestamps.first! {
             let timestampDiff = Double(timestamps.last! - timestamps.first!) / ECGData.timestampToSeconds
             let sampleIndexDiff = Double(indices.last! - indices.first!)
             return sampleIndexDiff / timestampDiff
@@ -28,8 +28,6 @@ final class ECGDataFile : Codable {
     var timestamps = [UInt64]() //timestamps
     var indices = [Int]() //to indices
     
-    var firstTimestamp:UInt64 = 0
-    var lastTimestamp:UInt64 = 0
     var saved = false
     var numSamples:Int { samples.count }
     
@@ -37,10 +35,25 @@ final class ECGDataFile : Codable {
     
     var filePath:String!
     var startDate = Date()
+    var firstTimestamp:UInt64 = 0
+    var lastTimestamp:UInt64 = 0
     
+    var streamId:String = "XXXXXXXX_ecg"
+    var streamSubtype:Int = 0
     
     init() {
         
+    }
+    
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        filePath = try container.decode(String.self, forKey: .filePath)
+        startDate = try container.decode(Date.self, forKey: .startDate)
+        firstTimestamp = try container.decode(UInt64.self, forKey: .firstTimestamp)
+        lastTimestamp = try container.decode(UInt64.self, forKey: .lastTimestamp)
+
+        streamId = try container.decodeIfPresent(String.self, forKey: .streamId) ?? "XXXXXXXX_ecg"
+        streamSubtype = try container.decodeIfPresent(Int.self, forKey: .streamSubtype) ?? 0
     }
     
     func nearestSampleIndexFor(timestamp:UInt64) -> Int {
@@ -57,9 +70,15 @@ final class ECGDataFile : Codable {
         return 0
     }
     
+    
+// MARK: appending
+    
     func canAppend(data:PolarEcgData) -> Bool {
         let count = data.samples.count
         if count < 1 {
+            return false
+        }
+        if !self.streamId.hasSuffix("ecg") {
             return false
         }
         if (samples.count + count) > ECGDataFile.maxSamples {
@@ -81,9 +100,78 @@ final class ECGDataFile : Codable {
             indices.append(samples.count)
             lastTimestamp = newData.timeStamp
         } else {
+            print("Can't add ecg data!")
+        }
+    }
+    
+    func canAppend(data:PolarPpgData) -> Bool {
+        let count = data.samples.map{$0.channelSamples.count}.reduce(0, +)
+        if count < 1 {
+            return false
+        }
+        if !self.streamId.hasSuffix("ppg") {
+            return false
+        }
+        if (samples.count + count) > ECGDataFile.maxSamples {
+            return false
+        }
+        if saved {
+            return false
+        }
+        return true
+    }
+    
+    func append(newData:PolarPpgData) {
+        if canAppend(data: newData) {
+            if timestamps.count == 0 {
+                firstTimestamp = newData.samples.first!.timeStamp
+            }
+            samples.append(contentsOf: newData.samples.flatMap{ $0.channelSamples })
+            timestamps.append(newData.samples.first!.timeStamp)
+            indices.append(samples.count)
+            lastTimestamp = newData.samples.first!.timeStamp
+            streamSubtype = newData.type.rawValue
+        } else {
+            print("Can't add ppg data!")
+        }
+    }
+    
+    func canAppend(data:PolarAccData) -> Bool {
+        let count = data.samples.count * 3 //xyz
+        if count < 3 {
+            return false
+        }
+        if !self.streamId.hasSuffix("acc") {
+            return false
+        }
+        if (samples.count + count) > ECGDataFile.maxSamples {
+            return false
+        }
+        if saved {
+            return false
+        }
+        return true
+    }
+    
+    func append(newData:PolarAccData) {
+        if canAppend(data: newData) {
+            if timestamps.count == 0 {
+                firstTimestamp = newData.samples.first!.timeStamp
+            }
+            samples.append(contentsOf: newData.samples.flatMap{[$0.x, $0.y, $0.z]})
+            timestamps.append(newData.samples.first!.timeStamp)
+            indices.append(samples.count)
+            lastTimestamp = newData.samples.first!.timeStamp
+        } else {
             print("Can't add!")
         }
     }
+    
+    
+    
+    
+    
+// MARK: saving and loading
     
     func loadFromFile(basePath:URL? = nil) {
         guard let filePath = self.filePath else { return }

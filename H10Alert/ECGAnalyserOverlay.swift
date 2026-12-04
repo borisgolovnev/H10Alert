@@ -11,11 +11,13 @@ class ECGAnalyserOverlay: UIView {
     
     let scale:CGFloat
     let analyzer:ECGAnalyser
+    let valuesPerPoint:CGFloat
     var extraGraphsToDraw = [Any]()
     
-    init(frame:CGRect, analyzer:ECGAnalyser, scale:CGFloat) {
+    init(frame:CGRect, analyzer:ECGAnalyser, scale:CGFloat, valuesPerPoint:CGFloat) {
         self.analyzer = analyzer
         self.scale = scale
+        self.valuesPerPoint = valuesPerPoint
         
         super.init(frame: frame)
         backgroundColor = .clear
@@ -43,7 +45,7 @@ class ECGAnalyserOverlay: UIView {
                 let RRseconds = Double(RRsamples) / analyzer.valuesPerSecond
                 let RRms = Int(RRseconds * 1000)
                 let HR = Int(round(60.0 / RRseconds))
-                let centerx = (CGFloat(qrsIndices[i] + qrsIndices[i-1]) / 2.0) / analyzer.valuesPerPoint + 2
+                let centerx = (CGFloat(qrsIndices[i] + qrsIndices[i-1]) / 2.0) / valuesPerPoint + 2
                 let showHR = UserDefaults.standard.bool(forKey: UserDefaults.Keys.showHR)
                 let showRR = UserDefaults.standard.bool(forKey: UserDefaults.Keys.showRR)
                 let string = (showRR ? String(RRms) : "") + "\n" + (showHR ? String(HR) : "")
@@ -88,7 +90,7 @@ class ECGAnalyserOverlay: UIView {
         ctx.setLineWidth(1)
         ctx.setStrokeColor(color.cgColor)
         
-        let xstep = 1.0 / analyzer.valuesPerPoint
+        let xstep = 1.0 / valuesPerPoint
         
         let ymid = bounds.midY
         for i in 0..<series.count {

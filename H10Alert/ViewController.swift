@@ -14,7 +14,13 @@ import AVFoundation
 
 class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, PolarBleApiDeviceHrObserver {
     
-    @IBOutlet weak var liveView: LiveEcgView!
+    let gizmo = AccelerometerGizmoView()
+    
+    @IBOutlet weak var liveViewContainer :UIView!
+    var liveViewEcg = LiveEcgView()
+    var liveViewPpg = LiveEcgView()
+    var ppgBaseline = 0.0
+    
     @IBOutlet weak var liveStatus: LiveStatusView!
     @IBOutlet weak var btnSymptoms: MainScreenButton!
     @IBOutlet weak var btnCancel: MainScreenButton!
@@ -25,6 +31,7 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
     @IBOutlet weak var stMockHR:UISegmentedControl!
     
     var leadsOn = false
+    var didAlertIrregular = false
     
     var liveData = ECGData()
     let hrCheck = HRChecker()
@@ -71,11 +78,20 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
         btnSymptoms.layer.rasterizationScale = view.window?.screen.scale ?? 3.0
         
         checkmark.alpha = 0
-        liveView.statusLabel.text = "Not connected"
+        
+        liveViewContainer.backgroundColor = .clear
+        
+        liveViewEcg.statusLabel.text = "Not connected"
+        liveViewContainer.addSubview(liveViewEcg)
+        
+        liveViewPpg.sampleRate = 55.0
+        liveViewPpg.traceColor = .cyan
+        liveViewContainer.addSubview(liveViewPpg)
+        
         liveStatus.clear()
         
-        liveView.addSubview(alertAbnormal)
-        liveView.addSubview(alertIrregular)
+        liveViewContainer.addSubview(alertAbnormal)
+        liveViewContainer.addSubview(alertIrregular)
         
         btnCancel.isEnabled = false
         alertAbnormal.isHidden = true
@@ -95,20 +111,28 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
         }
         
         hrCheck.irregularAlert = { isIrregular in
+            if self.didAlertIrregular { return }
             if isIrregular {
                 self.doMakeEvent("Irregular rhythm", showConfirmation: false)
                 self.alertAbnormal.isHidden = true
                 self.btnCancel.isEnabled = true
+                self.didAlertIrregular = true
             }
             self.alertIrregular.isHidden = !isIrregular
         }
+        
+        view.addSubview(gizmo)
     }
     
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         
-        alertAbnormal.frame = liveView.bounds
-        alertIrregular.frame = liveView.bounds
+        alertAbnormal.frame = liveViewContainer.bounds
+        alertIrregular.frame = liveViewContainer.bounds
+        liveViewEcg.frame = liveViewContainer.bounds
+        liveViewPpg.frame = liveViewContainer.bounds
+        gizmo.frame = CGRect(x: 0, y: 0, width: 80, height: 80)
+        gizmo.center = CGPoint(x: liveViewContainer.frame.midX, y: liveViewContainer.frame.maxY - 20)
     }
     
     override func viewWillAppear(_ animated: Bool) {
@@ -219,15 +243,15 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
     
     @objc private func deviceConnecting(notification: NSNotification) {
         if let deviceInfo = notification.object as? PolarDeviceInfo {
-            liveView.statusLabel.text = "Connecting to \(deviceInfo.deviceId)"
+            liveViewEcg.statusLabel.text = "Connecting to \(deviceInfo.deviceId)"
         } else {
-            liveView.statusLabel.text = "Connecting..."
+            liveViewEcg.statusLabel.text = "Connecting..."
         }
     }
     
     @objc private func deviceChanged(notification: NSNotification) {
         if let deviceInfo = notification.object as? PolarDeviceInfo {
-            liveView.statusLabel.text = "Connected to \(deviceInfo.deviceId)"
+            liveViewEcg.statusLabel.text = "Connected to \(deviceInfo.deviceId)"
         } else {
             liveStatus.clear()
         }
@@ -259,7 +283,7 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
         liveData.append(heartRate: hr)
     }
     
-    func processEcgData(_ data:PolarEcgData) {
+    func processEcgData(_ data:PolarEcgData, of streamId:String) {
         var newData = data
         if self.stMockHR.selectedSegmentIndex == 1 {
             newData = self.mockReaderSVTA.replace(data)
@@ -268,7 +292,7 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
         } else if self.stMockHR.selectedSegmentIndex == 3 {
             newData = self.mockReaderAFIB.replace(data)
         }
-        self.liveData.append(newData: newData)
+        self.liveData.append(newData: newData, for: streamId)
         self.liveStatus.setTime(duration: self.liveData.recordedDuration)
         
         hrCheck.checkData(data: newData)
@@ -276,9 +300,33 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
         
         if self.leadsOn {
             let samples = newData.samples.map{Float($0.voltage)/1000.0}
-            self.liveView.append(samples)
+            self.liveViewEcg.append(samples)
         }
     }
+    
+    func processPpgData(_ data:PolarPpgData, of streamId:String) {
+        self.liveData.append(newData: data, for:streamId)
+        
+        let allValues = data.samples.flatMap{ $0.channelSamples }
+        
+        let alpha = 0.05
+        let frames = allValues.count / 4
+        var ppgValues = [Float]()
+        
+        for f in 0..<frames {
+            let i = f * 4
+            let ambient = Double(allValues[i + 3])
+            let x = (Double(allValues[i]) + Double(allValues[i + 1]) + Double(allValues[i + 2])) / 3 + ambient
+            ppgBaseline += alpha * (x - ppgBaseline)
+            
+            let value = (x - ppgBaseline).rounded()
+            let filtered = Float(value / 8000.0)  //eyeballed
+            ppgValues.append(filtered)
+        }
+        self.liveViewPpg.append(ppgValues)
+    }
+    
+    
     
     @IBAction func saveTap() {
         let oldData = liveData
@@ -353,8 +401,32 @@ class ViewController: UIViewController, PolarBleApiDeviceFeaturesObserver, Polar
     func streamingFeaturesReady(_ identifier: String, streamingFeatures: Set<PolarBleSdk.PolarDeviceDataType>) {
         for feature in streamingFeatures {
             if feature == .ecg {
-                PolarApiWrapper.shared().startEcgWithDataCallback() { (data:PolarEcgData) in
-                    self.processEcgData(data)
+                print("Requesting ECG from \(identifier)")
+                let streamId = "\(identifier)_ecg"
+                liveData.resetTimestampAdjustment(for: streamId)
+                
+                PolarApiWrapper.shared().startStreaming(deviceId:identifier, dataType: .ecg) { (data:Any) in
+                    self.processEcgData(data as! PolarEcgData, of:streamId)
+                }
+            } else if feature == .acc {
+                print("Requesting ACC from \(identifier)")
+                let streamId = "\(identifier)_acc"
+                liveData.resetTimestampAdjustment(for: streamId)
+                
+                PolarApiWrapper.shared().startStreaming(deviceId: identifier, dataType: .acc) { (data:Any) in
+                    let newData = data as! PolarAccData
+                    self.liveData.append(newData: newData, for: streamId)
+                    if let acc = newData.samples.last {
+                        self.gizmo.update(Double(acc.x)/1000.0, Double(acc.y)/1000.0, Double(acc.y)/1000.0)
+                    }
+                }
+            } else if feature == .ppg {
+                print("Requesting PPG from \(identifier)")
+                let streamId = "\(identifier)_ppg"
+                liveData.resetTimestampAdjustment(for: streamId)
+                
+                PolarApiWrapper.shared().startStreaming(deviceId: identifier, dataType: .ppg) { (data:Any) in
+                    self.processPpgData(data as! PolarPpgData, of:streamId)
                 }
             }
         }

@@ -9,10 +9,27 @@ import Foundation
 
 import HealthKit
 import UIKit
+import PolarBleSdk
 
 extension String {
     func matches(_ regex: String) -> Bool {
         return self.range(of: regex, options: .regularExpression, range: nil, locale: nil) != nil
+    }
+    func polarDataType() -> PolarDeviceDataType {
+        if hasSuffix("ppg") {
+            return .ppg
+        } else if hasSuffix("ecg") {
+            return .ecg
+        } else if hasSuffix("acc") {
+            return .acc
+        }
+        return .ecg
+    }
+    func polarDeviceId() -> String {
+        String(prefix(8))
+    }
+    func polarDeviceName() -> String {
+        return polarDeviceId()
     }
 }
 
@@ -34,6 +51,7 @@ extension URL {
 extension UserDefaults {
     struct Keys {
         static let lastConnectedId = "lastConnected"
+        static let lastConnectedStreams = "lastConnectedStreams"
         
         static let autoConnect = "autoConnect"
         static let autoSave = "autoSave"
@@ -47,11 +65,9 @@ extension UserDefaults {
         static let lastUsedMMS = "lastUsedMMS"
         static let lastUsedMMMV = "lastUsedMMMV"
         
-        static let exportOptionTimestamps = "exportOptionTimestamps"
         static let exportOptionEvents = "exportOptionEvents"
-        static let exportOptionEventsOnly = "exportOptionEventsOnly"
-        static let exportOptionFormat = "exportOptionFormat"
-        static let exportOptionRange = "exportOptionRange"
+        static let exportOptionRRs = "exportOptionRRs"
+        static let exportOptionAccelerometerPoses = "exportOptionAccelerometerPoses"
     }
     
     class func setDefaultDefaults() {
@@ -94,4 +110,44 @@ extension UIApplication {
         let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         return "H10Alert (" + bundleVersion + ")"
     }
+}
+
+
+extension PolarDeviceDataType {
+    
+    var stride:Int {
+        switch self {
+        case .ecg: return 1
+        case .acc: return 3
+        case .ppg: return 4
+        default: return 1
+        }
+    }
+    var storageKey: String {
+        switch self {
+        case .ecg: return "ecg"
+        case .acc: return "acc"
+        case .ppg: return "ppg"
+        case .ppi: return "ppi"
+        case .gyro: return "gyro"
+        case .magnetometer: return "magnetometer"
+        case .hr: return "hr"
+        case .temperature: return "temperature"
+        }
+    }
+
+    init?(storageKey: String) {
+        guard let match = Self.allCases.first(where: { $0.storageKey == storageKey }) else {
+            return nil
+        }
+        self = match
+    }
+}
+
+
+extension UIColor {
+    static var ecgColor:UIColor { UIColor(red: 1.0, green: 0.5, blue: 0.0, alpha: 1.0) }
+    static var ppgColor:UIColor { UIColor(red: 0.0, green: 0.5, blue: 1.0, alpha: 1.0) }
+    static var accColor:UIColor { UIColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1.0) }
+    static var accCombinedColor:UIColor { UIColor(red: 0.2, green: 0.2, blue: 0.5, alpha: 1.0) }
 }

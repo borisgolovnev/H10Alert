@@ -10,6 +10,7 @@ import InfiniteGraph
 
 class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     
+    private var _deviceName:UILabel!
     private var _parameters:UILabel!
     private var _dateOffset:UILabel!
     private var _dl:CADisplayLink!
@@ -36,6 +37,15 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
         delegate = self
         backgroundColor = UIColor.clear
         lineColor = UIColor.label
+        
+        _deviceName = UILabel()
+        _deviceName.font = UIFont(name: "Menlo-Bold", size: 14)
+        _deviceName.text = "XXXXXXXX"
+        _deviceName.sizeToFit()
+        _deviceName.text = ""
+        _deviceName.textColor = .label
+        _deviceName.alpha = 0.8
+        addSubview(_deviceName)
         
         _parameters = UILabel()
         _parameters.font = UIFont(name: "Menlo-Bold", size: 14)
@@ -71,11 +81,20 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
         super.layoutSubviews()
         _parameters.frame = CGRect(x: bounds.origin.x, y: bounds.size.height - _parameters.frame.height - 4,
                                    width: _parameters.frame.width, height: _parameters.frame.height)
+        _deviceName.frame = CGRect(x: bounds.size.width - _deviceName.frame.size.width,
+                                   y: bounds.size.height - _parameters.frame.height - 4,
+                                   width: _deviceName.frame.width, height: _deviceName.frame.height)
+        
         _dateOffset.frame = CGRect(x: bounds.origin.x - 10 + bounds.size.width/2.0, y: bounds.origin.y + 4,
                                    width: _dateOffset.frame.width, height: _dateOffset.frame.height)
         
         
         _fastForward.frame = CGRect(origin: CGPoint(x: bounds.maxX - 44, y: 0), size: _fastForward.frame.size)
+        
+        let newSize = CGSize(width: 90000000, height: bounds.height)
+        if contentSize != newSize {
+            contentSize = newSize
+        }
     }
     
     override func drawNew() {
@@ -84,8 +103,17 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     }
     
     func updateStats() {
-        if let data = self.data as? ECGData {
-            _parameters.text = String(format: "%d mm/s, %d mm/mV, %.03f Hz", Int(data.mms), Int(data.mmmv), data.samplesPerSecond)
+        _deviceName.isHidden = true
+        if let data = self.data as? ECGDataSource {
+            _parameters.text = String(format: "%d mm/s, %d mm/mV, %.03f Hz", Int(data.mms), Int(data.mmmv), data.data.samplesPerSecond(of: data.streamId))
+            _deviceName.text = data.streamId.polarDeviceName()
+            _deviceName.isHidden = false
+            _deviceName.sizeToFit()
+        } else if let data = self.data as? PPGDataSource {
+            _parameters.text = String(format: "PPG, %.03f Hz", data.data.samplesPerSecond(of: data.streamId)/4.0)
+            _deviceName.text = data.streamId.polarDeviceName()
+            _deviceName.isHidden = false
+            _deviceName.sizeToFit()
         }
     }
     
@@ -96,7 +124,7 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     }
     
     fileprivate var maxTimestampPoint:CGFloat {
-        if let data = data as? ECGData {
+        if let data = data as? AppDataSource {
             if data.numValues == 0 || data.valuesPerPoint == 0 { return 0 }
             return CGFloat(data.numValues) / data.valuesPerPoint
         }
@@ -144,7 +172,7 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     }
     
     func cycleMms() {
-        guard let data = data as? ECGData else { return }
+        guard let data = data as? ECGDataSource else { return }
         
         if data.mms == 25.0 {
             data.mms = 50.0
@@ -162,7 +190,7 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     }
     
     func cycleMmmv() {
-        guard let data = data as? ECGData else { return }
+        guard let data = data as? ECGDataSource else { return }
         
         if data.mmmv == 10.0 {
             data.mmmv = 25.0
@@ -186,17 +214,17 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     }
     
     func analyze() {
-        guard let data = data as? ECGData else { return }
+        guard let data = data as? ECGDataSource else { return }
         
         let extra = 300
         let range = min(data.numValues, max(0, visibleRange.lowerBound - extra))..<min(data.numValues, visibleRange.upperBound + extra)
         if range.isEmpty { return }
         
-        let analyser = ECGAnalyser(with: data, range: range)
-        let left = Double(analyser.timeRange.lowerBound) / analyser.valuesPerPoint
-        let right = Double(analyser.timeRange.upperBound) / analyser.valuesPerPoint
+        let analyser = ECGAnalyser(with: data.data, range: range)
+        let left = Double(analyser.timeRange.lowerBound) / data.valuesPerPoint
+        let right = Double(analyser.timeRange.upperBound) / data.valuesPerPoint
         let overlayFrame = CGRect(x:left, y:0, width: right-left, height: bounds.maxY)
-        let overlay = ECGAnalyserOverlay(frame: overlayFrame, analyzer: analyser, scale: data.valueScale)
+        let overlay = ECGAnalyserOverlay(frame: overlayFrame, analyzer: analyser, scale: data.valueScale, valuesPerPoint: data.valuesPerPoint)
         
 //        let sampleData = data.getData(range).map { Double($0)/1000.0 }
 //        var detector = PanTompkinsQRSDetector(samplingRate: 200.0)
@@ -219,7 +247,7 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     @objc func updateAutoScroll() {
         if UIApplication.shared.applicationState != .active { return }
         if self.isTracking || self.isDecelerating || self.isDragging { return }
-        if let data = data as? ECGData {
+        if let data = data as? AppDataSource {
             if data.numValues == 0 || data.valuesPerPoint == 0 { return }
             
             let difference = maxTimestampPoint - graphEndTargetPoint
@@ -244,7 +272,7 @@ class ECGView: InfiniteGraphView, UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         _dateOffset.text = ""
         
-        if let data = data as? ECGData {
+        if let data = data as? AppDataSource {
             let screenCenter = bounds.midX
             let graphEnd = maxTimestampPoint
             let difference = screenCenter - graphEnd

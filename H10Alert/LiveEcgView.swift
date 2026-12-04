@@ -13,7 +13,11 @@ class LiveEcgView : UIView
     
     let statusLabel = UILabel()
     
-    var sampleRate: Double = 130
+    var sampleRate: Double = 130 {
+        didSet {
+            configureRing()
+        }
+    }
     var secondsPerScreen: Double = 4
     var minValue: CGFloat = -2
     var maxValue: CGFloat = 2

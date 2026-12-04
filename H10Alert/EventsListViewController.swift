@@ -18,13 +18,17 @@ class EventsListViewController : UIViewController, UITableViewDelegate, UITableV
     }()
     
     var ecgData:ECGData!
+    var ecgDataSource:ECGDataSource!
     @IBOutlet var tableView:UITableView!
     @IBOutlet var ecgView:ECGView!
     
     override func viewDidLoad() {
-        ecgView.data = ecgData
-        ecgView.contentSize = CGSize(width: 90000000, height: ecgView.frame.height)
-        ecgView.redrawCurrent()
+        if let streamId = ecgData.ecgDataStreamId() {
+            ecgDataSource = ECGDataSource(data: ecgData, streamId: streamId)
+            ecgView.data = ecgDataSource
+            ecgView.contentSize = CGSize(width: 90000000, height: ecgView.frame.height)
+            ecgView.redrawCurrent()
+        }
     }
     
     
@@ -47,8 +51,10 @@ class EventsListViewController : UIViewController, UITableViewDelegate, UITableV
         let keys = Array(ecgData.notes.keys).sorted()
         let cellKey = keys[indexPath.row]
         
-        let eventTimestamp = ecgData.getSampleNumberAt(timestamp:cellKey)
-        let eventDate = ecgData.startDate.addingTimeInterval(Double(eventTimestamp) / ecgData.samplesPerSecond)
+        guard let ecgStreamId = ecgData.ecgDataStreamId() else { return result }
+        
+        let eventTimestamp = ecgData.getSampleNumberAt(timestamp:cellKey, in: ecgStreamId)
+        let eventDate = ecgData.startDate.addingTimeInterval(Double(eventTimestamp) / ecgData.samplesPerSecond(of:ecgStreamId))
         
         var config = UIListContentConfiguration.subtitleCell()
         config.text = ecgData.notes[cellKey]

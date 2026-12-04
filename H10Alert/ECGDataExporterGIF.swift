@@ -34,11 +34,11 @@ class ECGDataExporterGIF: ECGDataExporter {
     }
     
     override func doExport() {
-        samplesPerGif = Int(data.samplesPerSecond * duration)
+        samplesPerGif = Int(data.samplesPerSecond(of: dataStream) * duration)
         mmInPoints = _size.width / (duration * mmPerSecond)
         
         let middle = (range.lowerBound + samplesPerGif / 2)
-        let upper = min(data.numValues, middle + samplesPerGif / 2)
+        let upper = min(data.numValues(of: dataStream), middle + samplesPerGif / 2)
         let lower = max(0, upper - samplesPerGif)
         range = lower..<upper
         
@@ -64,7 +64,7 @@ class ECGDataExporterGIF: ECGDataExporter {
     }
     
     func adjustSize() {
-        let values = data.getData(from: 0 + range.lowerBound, to: range.count + range.lowerBound)
+        let values = data.getData(of:dataStream, from: 0 + range.lowerBound, to: range.count + range.lowerBound)
         let path = pathForSeries(series: values, inRect: CGRectMake(0, 0, _size.width, _size.height))
         let pathBounds = path.bounds
         _size.height = max(_size.height, min(480, pathBounds.size.height))
@@ -126,7 +126,7 @@ class ECGDataExporterGIF: ECGDataExporter {
         }
         
         //graph
-        let values = data.getData(from: from + range.lowerBound, to: to + range.lowerBound)
+        let values = data.getData(of:dataStream, from: from + range.lowerBound, to: to + range.lowerBound)
         if values.count > 0 {
             var clippedRect = stripeRect
             if values.count < samplesPerGif {

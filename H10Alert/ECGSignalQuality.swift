@@ -102,9 +102,14 @@ struct ECGArtifactOptions {
     /// Window over which signal statistics are computed.
     var windowSeconds: Double = 0.25
 
+    /// Length of the blocks used to calibrate the typical QRS-window range.
+    /// Must be long enough that every block contains a beat (2 s covers down
+    /// to 30 bpm) and short enough that an artifact only spoils a few blocks.
+    var calibrationSeconds: Double = 2.0
+
     /// A window is artifact if its peak-to-peak range exceeds this multiple of
-    /// the recording's typical window range. A normal window containing a QRS
-    /// sits at roughly 1.0 by construction.
+    /// the typical range of a window containing a QRS (see `calibrationSeconds`).
+    /// A normal QRS window therefore sits at roughly 1.0 by construction.
     var rangeFactor: Float = 4.0
 
     /// A window is artifact if the baseline moved by more than this multiple of
@@ -134,14 +139,15 @@ enum ECGSignalQuality {
 
     /// Single pass over the raw data collecting window statistics, then two
     /// cheap passes over the statistics. The threshold is self-calibrating:
-    /// it's a multiple of the *median* window range across the whole recording,
-    /// which the artifact itself cannot move as long as it occupies a minority
-    /// of the file.
-    static func detectArtifacts(data: ECGData,
-                                options: ECGArtifactOptions = ECGArtifactOptions()) -> ECGArtifactMask {
-
-        let fs = data.samplesPerSecond
-        let total = data.numValues
+    /// it's a multiple of the typical range of a window *containing a QRS*
+    /// (median across the recording of each 2 s block's largest window), which
+    /// the artifact itself cannot move as long as it occupies a minority of
+    /// the file.
+    static func detectArtifacts(data: ECGData, options: ECGArtifactOptions = ECGArtifactOptions()) -> ECGArtifactMask {
+        guard let ecgStreamId = data.ecgDataStreamId() else { return ECGArtifactMask(totalSamples: 0) }
+        
+        let fs = data.samplesPerSecond(of: ecgStreamId)
+        let total = data.numValues(of: ecgStreamId)
         guard fs > 0, total > 0 else { return ECGArtifactMask(totalSamples: total) }
 
         let windowSamples = max(4, Int(options.windowSeconds * fs))
@@ -159,7 +165,7 @@ enum ECGSignalQuality {
             let lastWindow = min(windowCount, w + blockWindows)
             let start = w * windowSamples
             let end = lastWindow * windowSamples
-            let block = data.getData(start..<end).map { Float($0) }
+            let block = data.getData(start..<end, of: ecgStreamId).map { Float($0) }
 
             var k = w
             while k < lastWindow {
@@ -181,9 +187,34 @@ enum ECGSignalQuality {
 
         // MARK: self-calibration
 
-        let sorted = ranges.filter { $0 > 0 }.sorted()
-        guard !sorted.isEmpty else { return ECGArtifactMask(totalSamples: total) }
-        let typical = sorted[sorted.count / 2]
+        // "Typical" must mean the range of a window *containing a QRS*, because
+        // that is the scale rangeFactor and slopeFactor are written against.
+        //
+        // The median across ALL windows does not measure that. With 250 ms
+        // windows and a resting heart rate, most windows hold no QRS at all —
+        // at 60 bpm only about 40% do — so the median lands on a P/T-wave or
+        // baseline window, 3–10× smaller than a QRS window. The limits then
+        // sit at or below the QRS itself and the detector masks the R waves it
+        // is supposed to be protecting. It also gets *worse* the cleaner the
+        // recording is, since a quiet baseline pulls the median down further.
+        //
+        // Instead take the largest window in each calibration block (2 s by
+        // default, so every block holds at least one beat down to 30 bpm) and
+        // then the median of those maxima across the recording. That is the QRS
+        // scale, and an artifact occupying a minority of blocks still cannot
+        // move a median.
+        let blockSize = max(1, Int((options.calibrationSeconds / options.windowSeconds).rounded()))
+        var blockMaxima = [Float]()
+        var blockStart = 0
+        while blockStart + blockSize <= windowCount {
+            var blockMax: Float = 0
+            for k in blockStart..<(blockStart + blockSize) { blockMax = max(blockMax, ranges[k]) }
+            if blockMax > 0 { blockMaxima.append(blockMax) }
+            blockStart += blockSize
+        }
+        blockMaxima.sort()
+        guard !blockMaxima.isEmpty else { return ECGArtifactMask(totalSamples: total) }
+        let typical = blockMaxima[blockMaxima.count / 2]
         guard typical > 0 else { return ECGArtifactMask(totalSamples: total) }
 
         let rangeLimit = options.rangeFactor * typical

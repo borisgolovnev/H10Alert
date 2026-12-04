@@ -189,8 +189,11 @@ enum ECGQTAnalyser {
                         options: ECGQTOptions = ECGQTOptions()) -> ECGQTAnalysis {
 
         var analysis = ECGQTAnalysis()
-        let fs = data.samplesPerSecond
-        let total = data.numValues
+        
+        guard let ecgStreamId = data.ecgDataStreamId() else { return analysis }
+        
+        let fs = data.samplesPerSecond(of: ecgStreamId)
+        let total = data.numValues(of: ecgStreamId)
         guard fs > 0, total > 0, rPeaks.count > 4 else { return analysis }
 
         let preSamples = max(2, Int(options.preSeconds * fs))
@@ -236,7 +239,7 @@ enum ECGQTAnalyser {
             if !blockBeats.isEmpty {
                 let padStart = max(0, position - context)
                 let padEnd = min(total, coreEnd + context)
-                let raw = data.getData(padStart..<padEnd).map { Float($0) }
+                let raw = data.getData(padStart..<padEnd, of: ecgStreamId).map { Float($0) }
 
                 if raw.count > 16 {
                     let clean = ECGSignalPipeline.filtfilt(raw,

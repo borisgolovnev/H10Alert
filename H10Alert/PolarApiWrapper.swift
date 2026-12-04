@@ -29,22 +29,19 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
     }
     
     private init() {
-        api = PolarBleApiDefaultImpl.polarImplementation(DispatchQueue.main, features: [.feature_polar_online_streaming, .feature_hr])
+        api = PolarBleApiDefaultImpl.polarImplementation(DispatchQueue.main, features: [.feature_polar_online_streaming])
         api.observer = self
         api.deviceInfoObserver = self
         api.logger = self
         
-        deviceId = UserDefaults.standard.string(forKey: UserDefaults.Keys.lastConnectedId) ?? ""
         if UserDefaults.standard.bool(forKey: UserDefaults.Keys.autoConnect) {
-            tryToConnect()
+            let deviceId = UserDefaults.standard.string(forKey: UserDefaults.Keys.lastConnectedId) ?? ""
+            tryToConnect(deviceId)
         }
     }
 
     var api:PolarBleApi
-    var deviceId = ""
-    var connectedDevice = ""
-    
-    
+    var connectedDevices:[String] = []
     
     
     var deviceList = [PolarDeviceInfo]()
@@ -65,6 +62,10 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
                         self.deviceList.append(item)
                         completion()
                         NSLog("polar device found: \(item.name) connectable: \(item.connectable) address: \(item.address.uuidString)")
+                    } else if item.name.matches("Polar Sense \\w{8}") {
+                        self.deviceList.append(item)
+                        completion()
+                        NSLog("polar device found: \(item.name) connectable: \(item.connectable) address: \(item.address.uuidString)")
                     } else {
                         NSLog("some device found")
                     }
@@ -81,18 +82,16 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
     
     
     func select(device:PolarDeviceInfo) {
-        deviceId = device.deviceId
-        tryToConnect()
+        tryToConnect(device.deviceId)
     }
     
-    func tryToConnect() {
+    func tryToConnect(_ deviceId:String) {
         if deviceId != "" {
             do{
                 print("connecting to \(deviceId)")
                 try api.connectToDevice(deviceId)
             } catch let err {
                 print("\(err)")
-                deviceId = ""
             }
         }
     }
@@ -100,17 +99,14 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
     
     
     
-    
-    
-    
-    
-    var ecgRequest:Disposable?
-    func startEcgWithDataCallback(callback:@escaping (PolarEcgData)->Void) {
-        self.stopEcg()
-        ecgRequest = PolarApiWrapper.shared().api.requestStreamSettings(self.connectedDevice, feature: .ecg)
-            .asObservable()
-            .flatMap({ (settings) -> Observable<PolarEcgData> in
-                return self.api.startEcgStreaming(self.connectedDevice, settings: settings.maxSettings())
+    var requests = [String:Disposable]()
+    func startStreaming(deviceId:String, dataType:PolarDeviceDataType, callback:@escaping (Any)->Void) {
+        self.stopStreaming(deviceId: deviceId, dataType: dataType)
+        let streamKey = "\(deviceId)_\(dataType)"
+        let newRequest = PolarApiWrapper.shared().api.requestStreamSettings(deviceId, feature: dataType)
+        if dataType == .ecg {
+            requests[streamKey] = newRequest.asObservable().flatMap({ (settings) -> Observable<PolarEcgData> in
+                return self.api.startEcgStreaming(deviceId, settings: settings.maxSettings())
             })
             .observe(on: MainScheduler.instance)
             .subscribe{ e in
@@ -119,16 +115,54 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
                     callback(data)
                 case .error(let err):
                     print("ECG error: \(err)")
-                    self.stopEcg()
+                    self.stopStreaming(deviceId: deviceId, dataType: .ecg)
                 case .completed:
                     print("completed")
                     break
                 }
             }
+        } else if dataType == .ppg {
+            requests[streamKey] = newRequest.asObservable().flatMap({ (settings) -> Observable<PolarPpgData> in
+                return self.api.startPpgStreaming(self.connectedDevices.last!, settings: settings.maxSettings())
+            })
+            .observe(on: MainScheduler.instance)
+            .subscribe{ e in
+                switch e {
+                case .next(let data):
+                    callback(data)
+                case .error(let err):
+                    print("PPG error: \(err)")
+                    self.stopStreaming(deviceId: deviceId, dataType: .ppg)
+                case .completed:
+                    print("completed")
+                    break
+                }
+            }
+        } else if dataType == .acc {
+            requests[streamKey] = newRequest.asObservable().flatMap({ (settings) -> Observable<PolarAccData> in
+                return self.api.startAccStreaming(self.connectedDevices.last!, settings: settings.maxSettings())
+            })
+            .observe(on: MainScheduler.instance)
+            .subscribe{ e in
+                switch e {
+                case .next(let data):
+                    callback(data)
+                case .error(let err):
+                    print("PPG error: \(err)")
+                    self.stopStreaming(deviceId: deviceId, dataType: .ppg)
+                case .completed:
+                    print("completed")
+                    break
+                }
+            }
+        }
     }
-    func stopEcg() {
-        ecgRequest?.dispose()
-        self.ecgRequest = nil
+    
+    func stopStreaming(deviceId:String, dataType:PolarDeviceDataType) {
+        let streamKey = "\(deviceId)_\(dataType)"
+        requests[streamKey]?.dispose()
+        requests[streamKey] = nil
+        //_ = PolarApiWrapper.sharedApi.api.doRestart(deviceId, preservePairingInformation: true)
     }
     
     
@@ -145,14 +179,18 @@ class PolarApiWrapper : PolarBleApiObserver, PolarBleApiDeviceInfoObserver, Pola
     
     func deviceConnected(_ polarDeviceInfo: PolarDeviceInfo) {
         print("DEVICE CONNECTED: \(polarDeviceInfo)")
-        connectedDevice = polarDeviceInfo.deviceId
-        UserDefaults.standard.set(connectedDevice, forKey: UserDefaults.Keys.lastConnectedId)
+        if !connectedDevices.contains(polarDeviceInfo.deviceId) {
+            connectedDevices.append(polarDeviceInfo.deviceId)
+        }
+        UserDefaults.standard.set(polarDeviceInfo.deviceId, forKey: UserDefaults.Keys.lastConnectedId)
         NotificationCenter.default.post(name: PolarNotification.deviceChanged, object: polarDeviceInfo)
     }
     
     func deviceDisconnected(_ identifier: PolarBleSdk.PolarDeviceInfo, pairingError: Bool) {
         print("DISCONNECTED: \(identifier)")
-        connectedDevice = ""
+        if !connectedDevices.contains(identifier.deviceId) {
+            
+        }
         NotificationCenter.default.post(name: PolarNotification.deviceDisconnected, object: identifier)
         NotificationCenter.default.post(name: PolarNotification.deviceChanged, object: nil)
     }
